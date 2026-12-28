@@ -8,11 +8,12 @@ from google import genai
 from google.genai import types
 from pypdf import PdfReader
 
-MODELS = ["gemini-3.8-flash", "gemini-3.5-flash", "gemini-flash-lite-latest"]
+MODELS = ["gemini-flash-lite-latest", "gemini-3.5-flash", "gemini-3.8-flash"]
 EMBED_MODEL = "gemini-embedding-001"
 CHUNK_SIZE = 1800
 OVERLAP = 200
 BATCH_SIZE = 30
+RESULTS = 4
 UNKNOWN = "I don't know based on this document."
 
 STYLE = """
@@ -122,34 +123,46 @@ def prepare(chunks, store):
         bar.progress(finished / len(chunks), text=f"⏳ Prepared {finished} of {len(chunks)}")
 
 
-@st.spinner("🔎 Searching your document...", show_time=True)
-def answer(question, store):
+def answer(question, store, box):
     found = store.query(
         query_embeddings=embed([question], "RETRIEVAL_QUERY"),
-        n_results=5,
+        n_results=RESULTS,
     )
     sources = list(zip(found["documents"][0], found["metadatas"][0]))
     context = "\n\n".join(f"[Page {info['page']}]\n{text}" for text, info in sources)
     rules = (
-        "Answer only from the document extracts. "
+        "Answer only from the document extracts. Be brief and direct. "
         "Reply in the same language as the question. "
         "Mention the page numbers you used. "
         "If the extracts do not contain the answer, say this in the "
         f"language of the question: {UNKNOWN}"
     )
 
+    last_error = RuntimeError("No answer was returned.")
     for model in MODELS:
         try:
-            reply = get_ai().models.generate_content(
+            text = ""
+            stream = get_ai().models.generate_content_stream(
                 model=model,
                 contents=f"Document extracts:\n{context}\n\nQuestion: {question}",
                 config=types.GenerateContentConfig(system_instruction=rules),
             )
-            return reply.text, sources
+            for part in stream:
+                text += part.text or ""
+                box.markdown(text)
+            if text:
+                return text, sources
         except Exception as error:
             last_error = error
-            time.sleep(3)
+            time.sleep(1)
     raise last_error
+
+
+def show_sources(sources):
+    with st.expander("📄 View sources"):
+        for source, info in sources:
+            st.caption(f"Page {info['page']}")
+            st.text(source)
 
 
 def show_message(message):
@@ -157,10 +170,7 @@ def show_message(message):
     with st.chat_message(message["role"], avatar=avatar):
         st.markdown(message["text"])
         if message.get("sources"):
-            with st.expander("📄 View sources"):
-                for source, info in message["sources"]:
-                    st.caption(f"Page {info['page']}")
-                    st.text(source)
+            show_sources(message["sources"])
 
 
 st.markdown(STYLE, unsafe_allow_html=True)
@@ -195,7 +205,7 @@ store = get_db().get_or_create_collection(name, metadata={"hnsw:space": "cosine"
 
 if store.count() < len(chunks):
     st.info("Prepare this document once. Large files take a few minutes.", icon="⚙️")
-    if st.button("⚡ Prepare document", type="primary", use_container_width=True):
+    if st.button("⚡ Prepare document", type="primary", width="stretch"):
         try:
             prepare(chunks, store)
         except Exception as error:
@@ -222,15 +232,17 @@ question = st.chat_input("Ask a question about your PDF...")
 if question:
     asked = {"role": "user", "text": question}
     show_message(asked)
-    try:
-        text, sources = answer(question, store)
-    except Exception as error:
-        st.error("The AI is busy or the free limit is reached. Try again later.", icon="⚠️")
-        st.caption(str(error))
-        st.stop()
-    reply = {"role": "assistant", "text": text, "sources": sources}
-    show_message(reply)
-    st.session_state.messages += [asked, reply]
+    with st.chat_message("assistant", avatar="🤖"):
+        box = st.empty()
+        try:
+            with st.spinner("🔎 Searching your document...", show_time=True):
+                text, sources = answer(question, store, box)
+        except Exception as error:
+            st.error("The AI is busy or the free limit is reached. Try again later.", icon="⚠️")
+            st.caption(str(error))
+            st.stop()
+        show_sources(sources)
+    st.session_state.messages += [asked, {"role": "assistant", "text": text, "sources": sources}]
 
 if st.session_state.messages:
     if st.button("🗑️ Clear chat"):

@@ -10,8 +10,9 @@ from pypdf import PdfReader
 
 MODELS = ["gemini-3.8-flash", "gemini-3.5-flash", "gemini-flash-lite-latest"]
 EMBED_MODEL = "gemini-embedding-001"
-BATCH_SIZE = 20
-PAUSE_SECONDS = 15
+CHUNK_SIZE = 1800
+OVERLAP = 200
+BATCH_SIZE = 30
 UNKNOWN = "I don't know based on this document."
 
 STYLE = """
@@ -40,7 +41,7 @@ h1, h2, h3, p, button, input, textarea { font-family: 'Inter', sans-serif !impor
 [data-testid="stFileUploaderDropzone"] {
     border: 2px dashed #818cf8; border-radius: 16px; background: #eef2ff;
 }
-.stButton button, .stDownloadButton button { border-radius: 10px; font-weight: 600; }
+.stButton button { border-radius: 10px; font-weight: 600; }
 .foot { text-align: center; color: #64748b; font-size: .8rem; margin-top: 2rem; }
 </style>
 """
@@ -74,12 +75,12 @@ def get_db():
 
 
 @st.cache_data(show_spinner="Reading the PDF...", max_entries=3)
-def read_chunks(data, size=1000, overlap=200):
+def read_chunks(data):
     chunks = []
     for number, page in enumerate(PdfReader(io.BytesIO(data)).pages, start=1):
         text = page.extract_text() or ""
-        for start in range(0, len(text), size - overlap):
-            piece = text[start:start + size].strip()
+        for start in range(0, len(text), CHUNK_SIZE - OVERLAP):
+            piece = text[start:start + CHUNK_SIZE].strip()
             if piece:
                 chunks.append({"page": number, "text": piece})
     return chunks
@@ -94,6 +95,17 @@ def embed(texts, task):
     return [e.values for e in result.embeddings]
 
 
+def embed_with_retry(texts, bar, progress):
+    for attempt in range(6):
+        try:
+            return embed(texts, "RETRIEVAL_DOCUMENT")
+        except Exception as error:
+            if "429" not in str(error) or attempt == 5:
+                raise
+            bar.progress(progress, text="⏸️ Free limit reached, waiting 30 seconds...")
+            time.sleep(30)
+
+
 def prepare(chunks, store):
     done = store.count()
     bar = st.progress(done / len(chunks), text="⏳ Preparing the document...")
@@ -103,13 +115,11 @@ def prepare(chunks, store):
         store.upsert(
             ids=[str(i + j) for j in range(len(batch))],
             documents=texts,
-            embeddings=embed(texts, "RETRIEVAL_DOCUMENT"),
+            embeddings=embed_with_retry(texts, bar, i / len(chunks)),
             metadatas=[{"page": c["page"]} for c in batch],
         )
         finished = i + len(batch)
         bar.progress(finished / len(chunks), text=f"⏳ Prepared {finished} of {len(chunks)}")
-        if finished < len(chunks):
-            time.sleep(PAUSE_SECONDS)
 
 
 @st.spinner("🔎 Searching your document...", show_time=True)
@@ -180,7 +190,7 @@ if not chunks:
     st.error("No text found. This may be a scanned PDF.", icon="❌")
     st.stop()
 
-name = "doc_" + hashlib.md5(file.getvalue()).hexdigest()
+name = f"doc_{hashlib.md5(file.getvalue()).hexdigest()}_{CHUNK_SIZE}"
 store = get_db().get_or_create_collection(name, metadata={"hnsw:space": "cosine"})
 
 if store.count() < len(chunks):
